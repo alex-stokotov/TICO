@@ -75,4 +75,51 @@ end note
 
 <- PTQWrapper : model is fully executed and wrappers are excuted too
 
+-> api : convert(model=PTQWrapper)
+
+api <-> PTQQuantizer : convert()
+
+PTQQuantizer <-> QuantModuleBase : freeze_qparams
+note right
+    self._mode = Mode.QUANT
+    for obs in self._all_observers():
+        obs.enabled = False
+        obs.compute_qparams()
+end note
+
+QuantModuleBase <-> AffineObserverBase : compute_qparams()
+note right
+    // min, max from MinMaxObserver(AffineObserverBase)
+    min_val = self.min_val
+    max_val = self.max_val
+    scale = torch.clamp(max_abs, min=eps) / qmax
+end note
+
+-> PTQWrapper : model(x) -> PTQWrapper::forward(x)
+
+PTQWrapper -> QuantLinear : forward(x) by self.wrapped(x)
+note right
+	x_q = self._fq(x, self.obs_act_in)
+    # update w by other algorithms
+    out = F.linear(x_q, w, b)
+    self._fq(out, self.obs_act_out)
+end note
+
+QuantLinear <-> QuantModuleBase : _fq(x, obs)
+note right
+	if self._mode is Mode.CALIB:
+        obs.collect(x.detach(), **kwargs)
+        return x
+    if self._mode is Mode.QUANT:
+        return obs.fake_quant(x)
+end note
+
+QuantModuleBase <-> AffineObserverBase : fake_quant(x)
+note right
+    x_q = torch.round(x / scale + zp).clamp(qmin, qmax)
+    return (x_q - zp) * scale
+end note
+
+<- PTQWrapper : model is fully executed in quantized mode and wrappers are excuted to quantize by collected data
+
 @enduml
