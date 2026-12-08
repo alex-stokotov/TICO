@@ -1,0 +1,40 @@
+@startuml
+-> api : prepare(torch.nn.Module)
+
+api -> quantizer_registry : get_quantizer(cfg)
+api <- quantizer_registry : PTQQuantizer
+note right
+    PTQQuantizer,GPTQQuantizer,etc...
+end note
+
+api -> PTQQuantizer : prepare(model)
+PTQQuantizer -> PTQWrapHelper : wrap_supported(model)
+PTQWrapHelper <-> PTQWrapper : create
+PTQWrapper <-> QuantLinear : wrapped=QuantLinear
+note right 
+	wrapped_cls = lookup(type(module))
+
+	@register(nn.Linear) class QuantLinear(QuantModuleBase)
+	@register(nn.ReLU) class QuantReLU(QuantElementwise)
+end note
+
+PTQQuantizer <- PTQWrapHelper : PTQWrapper
+note right
+    class PTQWrapper(QuantModuleBase)...
+    class QuantModuleBase(nn.Module, ABC)...
+    
+    PTQWrapper/QuantModuleBase is used instead of original model.
+    It wraps/calls original model inside:
+    
+    def PTQWrapper::forward(self, *args, **kwargs):
+        return self.wrapped(*args, **kwargs)
+        // QuantLinear::forward()
+end note
+
+PTQQuantizer <-> QuantModuleBase : enable_calibration()
+note right
+	self._mode = Mode.CALIB
+end note
+
+api <- PTQQuantizer : model=PTQWrapper
+@enduml
