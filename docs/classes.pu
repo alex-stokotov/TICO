@@ -124,3 +124,129 @@ class MinMaxObserver {
 api ..> BaseQuantizer : calls prepare() / convert()
 
 @enduml
+
+-------------------------------------------
+
+@startuml
+-> LlamaGPTQQuantizer : prepare(torch.nn.Module)
+note right
+    model.forward = types.MethodType(model_forward_wrapper, model)
+    self._first_layer_ref.forward = types.MethodType(forward, self._first_layer_ref)
+    
+    def forward(layer, *args, **kwargs):
+        # collect inputs and stop
+        raise StopForward
+    
+    def model_forward_wrapper(_model, *m_args, **m_kwargs):
+        try:
+            return self._orig_model_forward(*m_args, **m_kwargs)
+        except StopForward:
+            # We stopped after the first layer
+            return None
+end note
+
+<- LlamaGPTQQuantizer : model with redefined forward
+
+<-> LlamaGPTQQuantizer : model(x) -> LlamaGPTQQuantizer::model_forward_wrapper(x)
+note right
+model is executed till first decoder layer:
+    - Embeding calculation is executed
+    - Collect inputs in cache_args, cache_kwargs
+end note
+
+-> LlamaGPTQQuantizer : convert(torch.nn.Module)
+
+LlamaGPTQQuantizer -> LlamaGPTQQuantizer
+note right
+Restore original forwards
+
+model.forward = self._orig_model_forward
+self._first_layer_ref.forward = self._orig_layer_forward
+end note
+
+loop for layer in _get_decoder_layers
+    LlamaGPTQQuantizer -> LlamaGPTQQuantizer
+    note right
+    Config GPTQ for Linear and register hook
+    
+    for name in subset:
+        # subset[name] == needed linear operation
+        gptq[name] = GPTQ(subset[name], ...)
+
+    def add_batch(name):
+        def _hook(_, inp, out):
+            gptq[name].add_batch(inp[0].data, out.data)
+            return _hook
+
+    handles = []
+    for name in subset:
+        # subset[name] == needed linear operation
+        handles.append(subset[name].register_forward_hook(add_batch(name)))
+    end note
+
+    LlamaGPTQQuantizer -> LlamaGPTQQuantizer
+    note right
+    Run full layer, hooks are executed for Linears,
+    and GPT collects inputs for Linear inside hooks
+
+    for batch_idx in range(self.num_batches):
+        # cache_args_batch, cache_kwargs_batch for this batch_idx
+        layer(*cache_args_batch, **cache_kwargs_batch)
+    
+    remove registered (at previous step) hooks
+    for h in handles:
+        h.remove()
+    end note
+
+    LlamaGPTQQuantizer -> LlamaGPTQQuantizer
+    note right
+    Quantize weights for Linears that were collected by GPTQ
+
+    for name in subset:
+        # subset[name] == needed linear operation
+        gptq[name].fasterquant(...)
+        gptq[name].free()
+    end note
+
+    LlamaGPTQQuantizer -> LlamaGPTQQuantizer
+    note right
+    Rerun full layer with quntized Linears weights
+    to get output for second layer
+
+    for batch_idx in range(self.num_batches):
+        # cache_args_batch, cache_kwargs_batch for this batch_idx
+        outs = layer(*cache_args_batch, **cache_kwargs_batch)
+
+        # update second layer inputs in the same place
+        outs = outs[0] if isinstance(outs, tuple) else outs
+        self.cache_args[0][batch_idx] = outs
+    end note
+end
+
+LlamaGPTQQuantizer -> LlamaGPTQQuantizer
+note right
+WHY lm_head is not quantized by GPTQ ?????
+
+prepared: PTQWrapper → QuantLlamaForCausalLM
+├── model: PTQWrapper → QuantLlamaModel
+│   ├── embed_tokens: PTQWrapper → QuantEmbedding
+│   ├── layers: ModuleList
+│   │   ├── [0]: PTQWrapper → QuantLlamaDecoderLayer
+│   │   │   ├── input_layernorm: PTQWrapper → QuantRMSNorm
+│   │   │   ├── self_attn: PTQWrapper → QuantLlamaAttention
+│   │   │   │   ├── q_proj: PTQWrapper → QuantLinear
+│   │   │   │   ├── k_proj: PTQWrapper → QuantLinear
+│   │   │   │   ├── v_proj: PTQWrapper → QuantLinear
+│   │   │   │   └── o_proj: PTQWrapper → QuantLinear
+│   │   │   ├── post_attention_layernorm: PTQWrapper → QuantRMSNorm
+│   │   │   └── mlp: PTQWrapper → QuantLlamaMLP
+│   │   │               ├── gate_proj: PTQWrapper → QuantLinear
+│   │   │               ├── up_proj: PTQWrapper → QuantLinear
+│   │   │               ├── act_fn: PTQWrapper → QuantSiLU
+│   │   │               └── down_proj: PTQWrapper → QuantLinear
+│   │   └── ... other layers ...
+│   └── norm: PTQWrapper → QuantRMSNorm
+└── lm_head: PTQWrapper → QuantLinear
+end note
+
+@enduml
